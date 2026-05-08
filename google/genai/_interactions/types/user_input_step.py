@@ -15,7 +15,7 @@
 
 # File generated from our OpenAPI spec by Stainless. See CONTRIBUTING.md for details.
 
-from typing import List, Optional
+from typing import List, Union
 from typing_extensions import Literal
 
 from .content import Content
@@ -29,4 +29,4 @@ class UserInputStep(BaseModel):
 
     type: Literal["user_input"]
 
-    content: Optional[List[Content]] = None
+    content: Union[List[Content], str, None] = None

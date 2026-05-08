@@ -17,7 +17,7 @@
 
 from __future__ import annotations
 
-from typing import Iterable
+from typing import Union, Iterable
 from typing_extensions import Literal, Required, TypedDict
 
 from .content_param import ContentParam
@@ -30,4 +30,4 @@ class UserInputStepParam(TypedDict, total=False):
 
     type: Required[Literal["user_input"]]
 
-    content: Iterable[ContentParam]
+    content: Union[Iterable[ContentParam], str]
