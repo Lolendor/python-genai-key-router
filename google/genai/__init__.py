@@ -16,11 +16,27 @@
 """Google Gen AI SDK"""
 
 from . import interactions
+from . import key_router
 from . import types
 from . import version
 from .client import Client
+from .key_router import ApiKeyEntry
+from .key_router import ApiKeyRouter
+from .key_router import ErrorRetryRule
+from .key_router import KeyRouterConfig
+from .key_router import KeyRouterError
+from .key_router import ModelRateLimits
 
 
 __version__ = version.__version__
 
-__all__ = ['Client']
+__all__ = [
+    'ApiKeyEntry',
+    'ApiKeyRouter',
+    'Client',
+    'ErrorRetryRule',
+    'KeyRouterConfig',
+    'KeyRouterError',
+    'ModelRateLimits',
+    'key_router',
+]

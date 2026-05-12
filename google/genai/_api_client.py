@@ -20,7 +20,7 @@ The BaseApiClient is intended to be a private module and is subject to change.
 """
 
 import asyncio
-from collections.abc import Generator
+from collections.abc import Generator, Sequence
 import copy
 from dataclasses import dataclass
 import inspect
@@ -56,6 +56,16 @@ import tenacity
 
 from . import _common
 from . import errors
+from .key_router import ApiKeyEntry
+from .key_router import ApiKeyRouter
+from .key_router import ErrorRetryRule
+from .key_router import estimate_tokens_and_images
+from .key_router import extract_model
+from .key_router import is_blocked_key_error
+from .key_router import is_quota_error
+from .key_router import KeyReservation
+from .key_router import KeyRouterConfig
+from .key_router import KeyRouterError
 from . import version
 from .types import HttpOptions
 from .types import HttpOptionsOrDict
@@ -268,6 +278,7 @@ class HttpResponse:
           key: ', '.join(headers.getall(key)) for key in headers.keys()
       }
 
+    self.key_router_reservation: Optional[KeyReservation] = None
     self.status_code: int = 200
     self.response_stream = response_stream
     self.byte_stream = byte_stream
@@ -531,7 +542,11 @@ def retry_args(options: Optional[HttpRetryOptions]) -> _common.StringDict:
   if options.attempts == 0:
     options.attempts = 1
   stop = tenacity.stop_after_attempt(options.attempts or _RETRY_ATTEMPTS)
-  retriable_codes = options.http_status_codes or _RETRY_HTTP_STATUS_CODES
+  retriable_codes = (
+      options.http_status_codes
+      if options.http_status_codes is not None
+      else _RETRY_HTTP_STATUS_CODES
+  )
   retry = tenacity.retry_if_exception(
       lambda e: (isinstance(e, errors.APIError) and e.code in retriable_codes)
       or isinstance(e, (httpx.TimeoutException, httpx.ConnectError)),
@@ -599,6 +614,9 @@ class BaseApiClient:
       self,
       vertexai: Optional[bool] = None,
       api_key: Optional[str] = None,
+      api_keys: Optional[Sequence[Union[str, ApiKeyEntry]]] = None,
+      key_router: Optional[ApiKeyRouter] = None,
+      key_router_config: Optional[Union[KeyRouterConfig, dict[str, Any]]] = None,
       credentials: Optional[google.auth.credentials.Credentials] = None,
       project: Optional[str] = None,
       location: Optional[str] = None,
@@ -606,6 +624,24 @@ class BaseApiClient:
   ):
     self.vertexai = vertexai
     self.custom_base_url = None
+    if api_key and (api_keys is not None or key_router is not None):
+      raise ValueError(
+          'api_key is mutually exclusive with api_keys and key_router.'
+      )
+    if api_keys is not None and key_router is not None:
+      raise ValueError('api_keys and key_router are mutually exclusive.')
+    if key_router is not None and key_router_config is not None:
+      raise ValueError(
+          'key_router_config can only be used when constructing a router from'
+          ' api_keys.'
+      )
+    if api_keys is not None and not api_keys:
+      raise ValueError('api_keys must contain at least one API key.')
+    if api_keys is not None:
+      self.key_router = ApiKeyRouter(api_keys, config=key_router_config)
+    else:
+      self.key_router = key_router
+
     if self.vertexai is None:
       env_enterprise_str = os.environ.get('GOOGLE_GENAI_USE_ENTERPRISE', None)
       env_vertexai_str = os.environ.get('GOOGLE_GENAI_USE_VERTEXAI', None)
@@ -635,17 +671,22 @@ class BaseApiClient:
         self.vertexai = env_vertexai
 
     # Validate explicitly set initializer values.
-    if (project or location) and api_key:
+    if self.vertexai and self.key_router:
+      raise ValueError(
+          'api_keys and key_router are supported for the Gemini Developer API'
+          ' only.'
+      )
+    if (project or location) and (api_key or self.key_router):
       # API cannot consume both project/location and api_key.
       raise ValueError(
-          'Project/location and API key are mutually exclusive in the client'
-          ' initializer.'
+          'Project/location and API key routing are mutually exclusive in the'
+          ' client initializer.'
       )
-    elif credentials and api_key:
+    elif credentials and (api_key or self.key_router):
       # API cannot consume both credentials and api_key.
       raise ValueError(
-          'Credentials and API key are mutually exclusive in the client'
-          ' initializer.'
+          'Credentials and API key routing are mutually exclusive in the'
+          ' client initializer.'
       )
 
     # Validate http_options if it is provided.
@@ -671,9 +712,14 @@ class BaseApiClient:
     env_project = os.environ.get('GOOGLE_CLOUD_PROJECT', None)
     env_location = os.environ.get('GOOGLE_CLOUD_LOCATION', None)
     env_api_key = get_env_api_key()
+    router_api_key = (
+        self.key_router.default_api_key if self.key_router is not None else None
+    )
     self.project = project or env_project
     self.location = location or env_location
-    self.api_key = api_key or env_api_key
+    self.api_key = api_key or router_api_key or (
+        None if self.key_router is not None else env_api_key
+    )
 
     self._credentials = credentials
     self._http_options = HttpOptions()
@@ -1309,15 +1355,31 @@ class BaseApiClient:
 
     if patched_http_options.headers is None:
       raise ValueError('Request headers must be set.')
+    headers = dict(patched_http_options.headers)
     populate_server_timeout_header(
-        patched_http_options.headers, timeout_in_seconds
+        headers, timeout_in_seconds
     )
     return HttpRequest(
         method=http_method,
         url=url,
-        headers=patched_http_options.headers,
+        headers=headers,
         data=request_dict,
         timeout=timeout_in_seconds,
+    )
+
+  def _copy_request_with_api_key(
+      self,
+      http_request: HttpRequest,
+      api_key: str,
+  ) -> HttpRequest:
+    headers = dict(http_request.headers)
+    headers['x-goog-api-key'] = api_key
+    return HttpRequest(
+        method=http_request.method,
+        url=http_request.url,
+        headers=headers,
+        data=http_request.data,
+        timeout=http_request.timeout,
     )
 
   def _request_once(
@@ -1381,12 +1443,193 @@ class BaseApiClient:
         response.headers, response if stream else [response.text]
     )
 
+  def _retry_options_for_request(
+      self, http_options: Optional[HttpOptionsOrDict]
+  ) -> Optional[HttpRetryOptions]:
+    if http_options:
+      parameter_model = (
+          HttpOptions(**http_options)
+          if isinstance(http_options, dict)
+          else http_options
+      )
+      if parameter_model.retry_options:
+        return parameter_model.retry_options
+    return self._http_options.retry_options
+
+  def _retry_without_status_codes(
+      self,
+      http_options: Optional[HttpOptionsOrDict],
+      status_codes: set[int],
+  ) -> tenacity.Retrying:
+    retry_options = self._retry_options_for_request(http_options)
+    if retry_options is None:
+      return tenacity.Retrying(**retry_args(None))
+    patched_options = retry_options.model_copy(deep=True)
+    retry_codes = (
+        patched_options.http_status_codes
+        if patched_options.http_status_codes is not None
+        else list(_RETRY_HTTP_STATUS_CODES)
+    )
+    patched_options.http_status_codes = [
+        code for code in retry_codes if code not in status_codes
+    ]
+    return tenacity.Retrying(**retry_args(patched_options))
+
+  def _async_retry_without_status_codes(
+      self,
+      http_options: Optional[HttpOptionsOrDict],
+      status_codes: set[int],
+  ) -> tenacity.AsyncRetrying:
+    retry_options = self._retry_options_for_request(http_options)
+    if retry_options is None:
+      return tenacity.AsyncRetrying(**retry_args(None))
+    patched_options = retry_options.model_copy(deep=True)
+    retry_codes = (
+        patched_options.http_status_codes
+        if patched_options.http_status_codes is not None
+        else list(_RETRY_HTTP_STATUS_CODES)
+    )
+    patched_options.http_status_codes = [
+        code for code in retry_codes if code not in status_codes
+    ]
+    return tenacity.AsyncRetrying(**retry_args(patched_options))
+
+  def _key_router_response_body(self, response: HttpResponse) -> Any:
+    if not response.response_stream:
+      return None
+    body = response.response_stream[0]
+    if isinstance(body, bytes):
+      body = body.decode('utf-8')
+    if isinstance(body, str):
+      try:
+        return json.loads(body)
+      except json.JSONDecodeError:
+        return None
+    return body
+
+  def _key_router_should_retry(self, error: errors.APIError) -> bool:
+    if self.key_router is None:
+      return False
+    if is_quota_error(error):
+      return self.key_router.config.retry_on_quota
+    if is_blocked_key_error(error):
+      return self.key_router.config.retry_on_blocked_key
+    return False
+
+  def _key_router_excluded_ids(self, tried_key_ids: set[str]) -> set[str]:
+    if self.key_router is None:
+      return set()
+    enabled_count = sum(
+        1 for key in self.key_router.list_keys() if key.get('enabled')
+    )
+    if enabled_count and len(tried_key_ids) < enabled_count:
+      return tried_key_ids
+    return set()
+
+  def _request_with_key_router(
+      self,
+      http_request: HttpRequest,
+      http_options: Optional[HttpOptionsOrDict] = None,
+      stream: bool = False,
+  ) -> HttpResponse:
+    if self.key_router is None:
+      raise KeyRouterError('No API key router is configured.')
+
+    model = extract_model(http_request.url, http_request.data)
+    estimated_tokens, estimated_images = estimate_tokens_and_images(
+        http_request.data
+    )
+    tried_key_ids: set[str] = set()
+    last_error: Optional[errors.APIError] = None
+    last_non_quota_error: Optional[errors.APIError] = None
+    retry = self._retry_without_status_codes(http_options, {429})
+    wait_for_key = self.key_router.config.wait_for_key
+    started = time.time()
+    # Per-rule retry counters: rule index → attempts so far
+    rule_retry_counts: dict[int, int] = {}
+
+    while True:
+      try:
+        reservation = self.key_router.reserve(
+            model=model,
+            estimated_tokens=estimated_tokens,
+            estimated_images=estimated_images,
+            exclude_key_ids=self._key_router_excluded_ids(tried_key_ids),
+        )
+      except KeyRouterError:
+        if wait_for_key and last_non_quota_error is None:
+          # All keys exhausted — wait for the earliest one to recover
+          wait, daily_blocked = self.key_router.earliest_available(model)
+          if daily_blocked:
+            # Every key hit its daily limit — fail fast, don't wait hours
+            if last_error is not None:
+              raise last_error
+            raise KeyRouterError(
+                'All API keys have exhausted their daily quota.'
+            )
+          elapsed = time.time() - started
+          remaining = self.key_router.config.max_wait_seconds - elapsed
+          if wait is not None and wait > 0 and remaining > 0:
+            actual_wait = min(wait + 0.5, remaining)
+            time.sleep(actual_wait)
+            tried_key_ids.clear()
+            continue
+        if last_error is not None:
+          raise last_error
+        raise
+
+      routed_request = self._copy_request_with_api_key(
+          http_request, reservation.api_key
+      )
+      try:
+        response = retry(self._request_once, routed_request, stream)  # type: ignore[no-any-return]
+      except errors.APIError as e:
+        self.key_router.record_error(reservation, e)
+        if is_quota_error(e) and wait_for_key:
+          # In wait_for_key mode, swallow quota errors and retry
+          tried_key_ids.add(reservation.key_id)
+          last_error = e
+          continue
+
+        # Check custom error retry rules
+        rule = self.key_router.find_error_retry_rule(e)
+        if rule is not None:
+          rule_idx = self.key_router.config.error_retry_rules.index(rule)
+          attempts = rule_retry_counts.get(rule_idx, 0)
+          if attempts < rule.max_retries:
+            rule_retry_counts[rule_idx] = attempts + 1
+            delay = rule.delay_seconds * (rule.backoff_factor ** attempts)
+            time.sleep(delay)
+            if not rule.use_same_key:
+              tried_key_ids.add(reservation.key_id)
+            last_error = e
+            continue
+          # Exhausted retries for this rule — fall through to raise
+
+        if not self._key_router_should_retry(e):
+          raise
+        if not is_quota_error(e):
+          last_non_quota_error = e
+        tried_key_ids.add(reservation.key_id)
+        last_error = e
+        continue
+
+      response.key_router_reservation = reservation
+      self.key_router.record_success(
+          reservation,
+          None if stream else self._key_router_response_body(response),
+      )
+      return response
+
   def _request(
       self,
       http_request: HttpRequest,
       http_options: Optional[HttpOptionsOrDict] = None,
       stream: bool = False,
   ) -> HttpResponse:
+    if self.key_router is not None and not self.vertexai:
+      return self._request_with_key_router(http_request, http_options, stream)
+
     if http_options:
       parameter_model = (
           HttpOptions(**http_options)
@@ -1568,12 +1811,112 @@ class BaseApiClient:
         await errors.APIError.raise_for_async_response(client_response)
         return HttpResponse(client_response.headers, [client_response.text])
 
+  async def _async_request_with_key_router(
+      self,
+      http_request: HttpRequest,
+      http_options: Optional[HttpOptionsOrDict] = None,
+      stream: bool = False,
+  ) -> HttpResponse:
+    if self.key_router is None:
+      raise KeyRouterError('No API key router is configured.')
+
+    model = extract_model(http_request.url, http_request.data)
+    estimated_tokens, estimated_images = estimate_tokens_and_images(
+        http_request.data
+    )
+    tried_key_ids: set[str] = set()
+    last_error: Optional[errors.APIError] = None
+    last_non_quota_error: Optional[errors.APIError] = None
+    retry = self._async_retry_without_status_codes(http_options, {429})
+    wait_for_key = self.key_router.config.wait_for_key
+    started = time.time()
+    # Per-rule retry counters: rule index → attempts so far
+    rule_retry_counts: dict[int, int] = {}
+
+    while True:
+      try:
+        reservation = await self.key_router.reserve_async(
+            model=model,
+            estimated_tokens=estimated_tokens,
+            estimated_images=estimated_images,
+            exclude_key_ids=self._key_router_excluded_ids(tried_key_ids),
+        )
+      except KeyRouterError:
+        if wait_for_key and last_non_quota_error is None:
+          # All keys exhausted — wait for the earliest one to recover
+          wait, daily_blocked = self.key_router.earliest_available(model)
+          if daily_blocked:
+            # Every key hit its daily limit — fail fast, don't wait hours
+            if last_error is not None:
+              raise last_error
+            raise KeyRouterError(
+                'All API keys have exhausted their daily quota.'
+            )
+          elapsed = time.time() - started
+          remaining = self.key_router.config.max_wait_seconds - elapsed
+          if wait is not None and wait > 0 and remaining > 0:
+            actual_wait = min(wait + 0.5, remaining)
+            await asyncio.sleep(actual_wait)
+            tried_key_ids.clear()
+            continue
+        if last_error is not None:
+          raise last_error
+        raise
+
+      routed_request = self._copy_request_with_api_key(
+          http_request, reservation.api_key
+      )
+      try:
+        response = await retry(self._async_request_once, routed_request, stream)  # type: ignore[no-any-return]
+      except errors.APIError as e:
+        self.key_router.record_error(reservation, e)
+        if is_quota_error(e) and wait_for_key:
+          # In wait_for_key mode, swallow quota errors and retry
+          tried_key_ids.add(reservation.key_id)
+          last_error = e
+          continue
+
+        # Check custom error retry rules
+        rule = self.key_router.find_error_retry_rule(e)
+        if rule is not None:
+          rule_idx = self.key_router.config.error_retry_rules.index(rule)
+          attempts = rule_retry_counts.get(rule_idx, 0)
+          if attempts < rule.max_retries:
+            rule_retry_counts[rule_idx] = attempts + 1
+            delay = rule.delay_seconds * (rule.backoff_factor ** attempts)
+            await asyncio.sleep(delay)
+            if not rule.use_same_key:
+              tried_key_ids.add(reservation.key_id)
+            last_error = e
+            continue
+          # Exhausted retries for this rule — fall through to raise
+
+        if not self._key_router_should_retry(e):
+          raise
+        if not is_quota_error(e):
+          last_non_quota_error = e
+        tried_key_ids.add(reservation.key_id)
+        last_error = e
+        continue
+
+      response.key_router_reservation = reservation
+      self.key_router.record_success(
+          reservation,
+          None if stream else self._key_router_response_body(response),
+      )
+      return response
+
   async def _async_request(
       self,
       http_request: HttpRequest,
       http_options: Optional[HttpOptionsOrDict] = None,
       stream: bool = False,
   ) -> HttpResponse:
+    if self.key_router is not None and not self.vertexai:
+      return await self._async_request_with_key_router(
+          http_request, http_options, stream
+      )
+
     if http_options:
       parameter_model = (
           HttpOptions(**http_options)
@@ -1624,16 +1967,24 @@ class BaseApiClient:
     )
 
     session_response = self._request(http_request, http_options, stream=True)
+    reservation = session_response.key_router_reservation
     for chunk in session_response.segments():
+      if self.key_router is not None and reservation is not None:
+        self.key_router.record_success(reservation, chunk)
       chunk_dump = json.dumps(chunk)
       try:
         if chunk_dump.startswith('{"error":'):
           chunk_json = json.loads(chunk_dump)
-          errors.APIError.raise_error(
-              chunk_json.get('error', {}).get('code'),
-              chunk_json,
-              session_response,
-          )
+          try:
+            errors.APIError.raise_error(
+                chunk_json.get('error', {}).get('code'),
+                chunk_json,
+                session_response,
+            )
+          except errors.APIError as e:
+            if self.key_router is not None and reservation is not None:
+              self.key_router.record_error(reservation, e)
+            raise
       except json.decoder.JSONDecodeError:
         logger.debug(
             'Failed to decode chunk that contains an error: %s' % chunk_dump
@@ -1672,18 +2023,26 @@ class BaseApiClient:
     response = await self._async_request(
         http_request=http_request, http_options=http_options, stream=True
     )
+    reservation = response.key_router_reservation
 
     async def async_generator():  # type: ignore[no-untyped-def]
       async for chunk in response:
+        if self.key_router is not None and reservation is not None:
+          self.key_router.record_success(reservation, chunk)
         chunk_dump = json.dumps(chunk)
         try:
           if chunk_dump.startswith('{"error":'):
             chunk_json = json.loads(chunk_dump)
-            await errors.APIError.raise_error_async(
-                chunk_json.get('error', {}).get('code'),
-                chunk_json,
-                response,
-            )
+            try:
+              await errors.APIError.raise_error_async(
+                  chunk_json.get('error', {}).get('code'),
+                  chunk_json,
+                  response,
+              )
+            except errors.APIError as e:
+              if self.key_router is not None and reservation is not None:
+                self.key_router.record_error(reservation, e)
+              raise
         except json.decoder.JSONDecodeError:
           logger.debug(
               'Failed to decode chunk that contains an error: %s' % chunk_dump
